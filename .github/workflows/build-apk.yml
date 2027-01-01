@@ -408,21 +408,50 @@ jobs:
       # `yes |` is a catch-all for any leftover interactive prompt in the
       # toolchain (sdkmanager license, etc). buildozer.spec already sets
       # android.accept_sdk_license = True, which handles the pexpect path;
-      # this covers the rest. The pipeline's exit code is buildozer's.
+      # this covers the rest. The default shell is `bash -e {0}` (no
+      # pipefail), so a pipeline's status is tee's; read PIPESTATUS[1]
+      # immediately to get buildozer's own exit code.
       - name: Build debug APK
         run: |
           cd "${{ steps.locate.outputs.dir }}"
-          # ★ 修复 3：429 是瞬时错误，退避 60s 最多重试 3 次。buildozer
-          # 是增量的，重跑只重做 Gradle 阶段，已下载的 SDK/NDK 与已编译的
+          # ★ 修复 3：只对真实的 429 退避 60s（最多 3 次）。buildozer 是
+          # 增量的，重跑只重做 Gradle 阶段，已下载的 SDK/NDK 与已编译的
           # p4a recipe 全部复用，所以只有第一轮慢。
+          # ★ 修复 4：p4a 从 master 克隆，会把 sdkmanager --list 里的
+          # "38.0.0 rc2" 归一化成不存在的 "38.0.0rc2"。首次失败后预装
+          # 一个稳定版 build-tools，让 "build-tools folder not found"
+          # 分支被跳过，然后立即重试（确定性错误，不需要等 60s）。
           for i in 1 2 3; do
             echo "=== buildozer attempt $i/3 ==="
-            if yes | buildozer -v android debug; then
+            log="$RUNNER_TEMP/buildozer-attempt-$i.log"
+            yes | buildozer -v android debug 2>&1 | tee "$log"
+            rc=${PIPESTATUS[1]}
+            if [ "$rc" -eq 0 ]; then
               echo "::notice::build succeeded on attempt $i"
               exit 0
             fi
-            echo "::warning::attempt $i failed (429 Too Many Requests?); sleeping 60s"
-            sleep 60
+            if grep -qE 'Failed to find package build-tools;|build-tools;[0-9.]+rc[0-9]+' "$log"; then
+              root="$HOME/.buildozer/android/platform/android-sdk"
+              sdk="$root/tools/bin/sdkmanager"
+              echo "::warning::attempt $i hit the p4a build-tools name bug; installing build-tools;37.0.0"
+              if [ -x "$sdk" ]; then
+                yes | "$sdk" --sdk_root="$root" "build-tools;37.0.0" || true
+              fi
+              if ls "$root"/build-tools/*/apksigner >/dev/null 2>&1; then
+                echo "::notice::stable build-tools in place; retrying immediately"
+                continue
+              fi
+              echo "::error::could not preinstall a stable build-tools; sdkmanager is not ready"
+              exit 1
+            fi
+            if grep -qE '429 Too Many Requests|status code 429|HTTP/[0-9.]+ 429|Could not .*429' "$log"; then
+              echo "::warning::attempt $i failed with a real 429; sleeping 60s"
+              sleep 60
+              continue
+            fi
+            echo "::error::buildozer failed with a non-transient error on attempt $i (exit $rc)"
+            grep -nE 'Error code:|Command failed|Failed to find|error:|Exception|FAIL' "$log" | tail -40 || true
+            exit 1
           done
           echo "::error::buildozer failed after 3 attempts"
           exit 1
@@ -717,6 +746,67 @@ jobs:
           fi
           echo "::notice::re-signed and confirmed: $AFTER - this APK will install"
           echo "::notice::in place over any build made with this key"
+
+      # Old-device compatibility report (Android 10/11, API 29/30).
+      #
+      # When an APK opens to a black SDL terminal, the Python layer never
+      # started, so the app's own picokey.log does not exist yet. The three
+      # packaging facts a reporter would otherwise need adb for are printed
+      # here instead: whether the native libraries are stored uncompressed
+      # and aligned, which sdk/targetSdk the manifest declares, and which
+      # signing schemes the APK verifies with. Diagnostic only - never fails
+      # a build.
+      - name: Old-device compatibility report
+        if: ${{ always() }}
+        run: |
+          cd "${{ steps.locate.outputs.dir }}"
+          APK="${{ steps.verify.outputs.apk }}"
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::warning::no APK to inspect"
+            exit 0
+          fi
+          echo "=== APK: $APK ==="
+
+          echo "--- native libraries ---"
+          unzip -lv "$APK" | grep -E 'lib/.*\.so$' | head -30 || true
+          COMPRESSED=$(unzip -lv "$APK" \
+            | awk '/lib\/.*\.so$/ && $0 !~ /Stored/ {print $NF}' | head -5 || true)
+          if [ -n "$COMPRESSED" ]; then
+            echo "::warning::compressed .so: $COMPRESSED - an old linker may refuse to load it"
+          else
+            echo "::notice::native libraries are stored uncompressed"
+          fi
+
+          AS=""
+          for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" \
+                      "$HOME/.buildozer/android/platform/android-sdk" \
+                      /usr/lib/android-sdk; do
+            [ -n "$root" ] || continue
+            cand=$(ls "$root"/build-tools/*/apksigner 2>/dev/null | head -1 || true)
+            if [ -n "$cand" ] && [ -x "$cand" ]; then AS="$cand"; break; fi
+          done
+          if [ -n "$AS" ]; then
+            ZA=$(dirname "$AS")/zipalign
+            if [ -x "$ZA" ]; then
+              if "$ZA" -c -p 4 "$APK" >/dev/null 2>&1; then
+                echo "::notice::zipalign -p 4 check: ok"
+              else
+                echo "::warning::zipalign -p 4 check failed; native libs may not be page-aligned"
+              fi
+            fi
+            echo "--- signature schemes ---"
+            "$AS" verify --verbose "$APK" 2>&1 \
+              | grep -Ei 'Verifies|v1 scheme|v2 scheme|v3 scheme|WARNING' | head -20 || true
+          fi
+
+          AAPT=$(ls "$HOME"/.buildozer/android/platform/android-sdk/build-tools/*/aapt 2>/dev/null \
+                 | head -1 || true)
+          if [ -n "$AAPT" ]; then
+            echo "--- manifest levels ---"
+            "$AAPT" dump badging "$APK" 2>/dev/null \
+              | grep -E '^sdkVersion|^targetSdkVersion|native-code' || true
+          fi
+          exit 0
 
       # Kept as well: artifacts survive even if the release step is skipped or
       # fails, and they cost nothing extra.
