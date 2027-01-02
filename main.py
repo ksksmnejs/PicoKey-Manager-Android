@@ -105,6 +105,34 @@ def _external_dir() -> str:
         return ""
 
 
+def _android_runtime() -> str:
+    """SDK level and ABIs for the persistent log; empty on desktop.
+
+    A "black terminal" report usually arrives with no log at all, and the
+    first question is always "which Android was it". Reading it here costs one
+    cached Java class lookup and never raises: the start-up path must not be
+    able to fail because of a diagnostic.
+    """
+    try:
+        from kivy.utils import platform as _pf
+        if _pf != "android":
+            return ""
+        from jnius import autoclass
+        Build = autoclass("android.os.Build")
+        sdk = int(Build.VERSION.SDK_INT)
+        abis = ""
+        try:
+            abis = ",".join(str(a) for a in Build.SUPPORTED_ABIS)
+        except Exception:
+            try:
+                abis = str(Build.CPU_ABI)
+            except Exception:
+                pass
+        return " | android sdk=%d abis=%s" % (sdk, abis or "unknown")
+    except Exception:
+        return ""
+
+
 def _log_dir() -> str:
     """Where the log file lives, or "" when there is nowhere to write."""
     try:
@@ -1702,9 +1730,9 @@ class PicoKeyApp(App):
         self._refresh_log_path()
         _rotate_log()
         _install_excepthooks()
-        _write_log("=== PicoKey Manager start %s | v%s | build %s ===\n" %
+        _write_log("=== PicoKey Manager start %s | v%s | build %s%s ===\n" %
                    (time.strftime("%Y-%m-%d %H:%M:%S"),
-                    APP_VERSION, BUILD_COMMIT))
+                    APP_VERSION, BUILD_COMMIT, _android_runtime()))
         try:
             return self._build_impl()
         except Exception:
@@ -1721,6 +1749,9 @@ class PicoKeyApp(App):
         from kivy.uix.label import Label
         from kivy.uix.scrollview import ScrollView
 
+        runtime = _android_runtime().strip(" |")
+        if runtime:
+            detail = "Runtime: %s\n\n%s" % (runtime, detail)
         root = BoxLayout(orientation="vertical", padding=[12, 24, 12, 12])
         root.add_widget(Label(
             text="启动失败 / Startup failed", size_hint_y=None, height=40,

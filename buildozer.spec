@@ -40,6 +40,15 @@ android.extra_manifest_xml = ./src/android/usb_host_feature.xml
 android.api = 35
 android.minapi = 26
 
+# Compatibility with Android 10/11 (API 29/30), where the APK opens to a
+# black SDL terminal instead of the UI. `android.api` is the compile/target
+# SDK and may stay ahead of the device; what matters for the native libraries
+# is the NDK API they are built against. Pin both explicitly so a toolchain
+# upgrade cannot silently raise the minimum syscall/symbol level and make
+# libpython / libjnius / SDL2 fail to dlopen on older linkers.
+android.ndk = 25b
+android.ndk_api = 21
+
 # arm64 only: one arch roughly halves the build time and every current phone
 # (including the Snapdragon 8+ Gen1 in a OnePlus Ace 2) is arm64-v8a. Add
 # armeabi-v7a back here only if you need a 32-bit device.
